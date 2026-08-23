@@ -1,0 +1,28 @@
+[package]
+name = "svod-plugin-files-s3"
+version = "0.1.0"
+# Версионируется независимо от продукта: совместимость объявлена в паспорте.
+edition = "2024"
+
+# Реализация порта `BlobStore` поверх S3-совместимого хранилища (MinIO/rustfs/AWS).
+# Взаимозаменяема с `svod-plugin-files` (локальная ФС): продукт включает обе,
+# активна ОДНА — по конфигу (есть `S3_ENDPOINT` → S3; иначе `FILES_ROOT` → ФС).
+# HTTP — на reqwest, подпись — ручной AWS SigV4 (без тяжёлого S3-SDK).
+[dependencies]
+svod-kernel = { version = ">=0.1, <0.2", registry = "hse-t1-fkn" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt"] }
+tracing = "0.1"
+anyhow = "1"
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = [
+	"rustls-no-provider",
+	"webpki-roots",
+	"stream",
+] }
+hmac = "0.12"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["clock"] }
+# Потоковое чтение объекта: набор данных едет клиенту кусками, а не целиком в
+# память сервера (порт BlobStore, решение 0009).
+futures-util = { version = "0.3", default-features = false }
