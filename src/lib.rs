@@ -57,6 +57,8 @@ struct S3Config {
     secret_key: String,
     region: String,
     host: String, // host[:port] из endpoint — для заголовка Host и подписи
+    /// Адрес хранилища, доступный из браузера. Пусто — хранилище внутреннее.
+    public_url: Option<String>,
 }
 
 impl S3Config {
@@ -74,6 +76,8 @@ impl S3Config {
             .unwrap_or(&endpoint);
         let host = rest.split('/').next().unwrap_or(rest).to_string();
         Some(S3Config {
+            public_url: svod_kernel::config::str_var("S3_PUBLIC_URL")
+                .map(|u| u.trim_end_matches('/').to_string()),
             endpoint,
             bucket,
             access_key,
@@ -82,6 +86,19 @@ impl S3Config {
             host,
         })
     }
+}
+
+/// Подписанная ссылка наружу. `None` — хранилище внутреннее, отдавать нечего.
+///
+/// Зачем это правило. Подпись делается для endpoint'а, которым ходит сервер, а
+/// он бывает внутренним (`mytask-rustfs:9000`). Отдать такую ссылку браузеру —
+/// значит сломать показ картинок и аватаров: 302 уводит на адрес, которого
+/// снаружи нет. Поэтому ссылку отдаём, только когда явно сказано, каким адресом
+/// хранилище видно из мира.
+fn to_public(cfg: &S3Config, url: String) -> Option<String> {
+    cfg.public_url
+        .as_ref()
+        .map(|p| url.replacen(&cfg.endpoint, p, 1))
 }
 
 /// S3-реализация файлового хранилища.
@@ -362,7 +379,9 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn presign_get(&self, key: &str, ttl_secs: u64) -> ApiResult<Option<String>> {
-        Ok(Some(self.presign("GET", key, ttl_secs)))
+        // None → вызывающий отдаст байты сам (`serve`), same-origin. Хранилище
+        // при этом остаётся приватным, и публичный прокси не нужен.
+        Ok(to_public(&self.cfg, self.presign("GET", key, ttl_secs)))
     }
 }
 
@@ -410,5 +429,41 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
         );
         platform.provide::<dyn BlobStore>(std::sync::Arc::new(S3BlobStore::new(cfg)));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(public: Option<&str>) -> S3Config {
+        S3Config {
+            endpoint: "http://mytask-rustfs:9000".into(),
+            bucket: "b".into(),
+            access_key: "k".into(),
+            secret_key: "s".into(),
+            region: "us-east-1".into(),
+            host: "mytask-rustfs:9000".into(),
+            public_url: public.map(str::to_string),
+        }
+    }
+
+    /// Внутреннее хранилище ссылку не отдаёт: 302 на внутренний адрес из
+    /// браузера не открывается, и картинки перестают показываться.
+    #[test]
+    fn без_публичного_адреса_ссылки_нет() {
+        assert!(to_public(&cfg(None), "http://mytask-rustfs:9000/b/f.png?sig=1".into()).is_none());
+    }
+
+    /// Публичное — отдаёт, и внутренний адрес наружу не просачивается.
+    #[test]
+    fn внутренний_адрес_заменяется_на_внешний() {
+        let url = to_public(
+            &cfg(Some("https://s3.example.ru")),
+            "http://mytask-rustfs:9000/b/f.png?X-Amz-Signature=abc".into(),
+        )
+        .expect("ссылка должна быть");
+        assert_eq!(url, "https://s3.example.ru/b/f.png?X-Amz-Signature=abc");
+        assert!(!url.contains("mytask-rustfs"), "внутренний адрес утёк: {url}");
     }
 }

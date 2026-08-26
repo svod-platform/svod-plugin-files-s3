@@ -1,0 +1,3 @@
+# Реестр «Свод» (kellnr): нужен, чтобы крейт собирался и публиковался отдельно.
+[registries.hse-t1-fkn]
+index = "sparse+https://crates.trusted-ai.ru/api/v1/crates/"
