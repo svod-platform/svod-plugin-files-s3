@@ -8,7 +8,7 @@
 //! лучше гонять через `presign_*` (прямая заливка/скачивание) — задел на будущее;
 //! пока байтовые методы (attachments ≤ 25 МБ идут через сервис).
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use svod_kernel::blobs::{BlobMeta, BlobStore, BlobStream};
@@ -435,6 +435,27 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Подпись SigV4 держится на этих двух функциях, а они на внешних
+    /// библиотеках, которые меняют трейты от версии к версии. Известные
+    /// значения из спецификаций ловят подмену алгоритма: без них поломка
+    /// вылезет отказом хранилища в бою, а не здесь.
+    #[test]
+    fn хеш_и_подпись_считаются_по_спецификации() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // RFC 4231, случай 2: ключ «Jefe», данные «what do ya want for nothing?».
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 
     fn cfg(public: Option<&str>) -> S3Config {
         S3Config {

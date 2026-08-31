@@ -20,8 +20,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 	"webpki-roots",
 	"stream",
 ] }
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 chrono = { version = "0.4", features = ["clock"] }
 # Потоковое чтение объекта: набор данных едет клиенту кусками, а не целиком в
 # память сервера (порт BlobStore, решение 0009).
