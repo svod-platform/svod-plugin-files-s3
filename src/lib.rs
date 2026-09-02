@@ -107,6 +107,57 @@ pub struct S3BlobStore {
     client: reqwest::Client,
 }
 
+/// SigV4 поверх одной конфигурации. Свободной функцией, а не методом: подпись
+/// не зависит от HTTP-клиента, и проверять её надо без него — построить клиент
+/// в тесте нельзя, провайдер шифрования ставит хост.
+fn sign_uri_with(
+    c: &S3Config,
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    payload_hash: &str,
+) -> (String, Vec<(String, String)>) {
+    let now = chrono::Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+
+    let canonical_headers = format!(
+        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+        c.host, payload_hash, amz_date
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", c.region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{}", c.secret_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, c.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        c.access_key
+    );
+    let url = format!("{}{canonical_uri}", c.endpoint);
+    let headers = vec![
+        ("authorization".to_string(), authorization),
+        ("x-amz-date".to_string(), amz_date),
+        ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
+    ];
+    (url, headers)
+}
+
 impl S3BlobStore {
     fn new(cfg: S3Config) -> Self {
         S3BlobStore {
@@ -118,51 +169,28 @@ impl S3BlobStore {
     /// Подписать запрос (AWS SigV4). Возвращает (url, заголовки). Заголовок `Host`
     /// НЕ добавляем — reqwest выставит его сам из URL, и он совпадёт с подписанным.
     fn sign(&self, method: &str, key: &str, payload_hash: &str) -> (String, Vec<(String, String)>) {
-        let c = &self.cfg;
-        let now = chrono::Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
-
-        // path-style: /bucket/key. Наши ключи — безопасный ASCII (uuid/сегменты),
-        // поэтому URI-кодирование сегментов не требуется.
-        let canonical_uri = format!("/{}/{}", c.bucket, key);
-        let canonical_headers = format!(
-            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-            c.host, payload_hash, amz_date
-        );
-        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-        let canonical_request = format!(
-            "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-        );
-
-        let scope = format!("{date_stamp}/{}/s3/aws4_request", c.region);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-            sha256_hex(canonical_request.as_bytes())
-        );
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", c.secret_key).as_bytes(),
-            date_stamp.as_bytes(),
-        );
-        let k_region = hmac_sha256(&k_date, c.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            c.access_key
-        );
-        let url = format!("{}{canonical_uri}", c.endpoint);
-        let headers = vec![
-            ("authorization".to_string(), authorization),
-            ("x-amz-date".to_string(), amz_date),
-            ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
-        ];
-        (url, headers)
+        let uri = format!("/{}/{}", self.cfg.bucket, key);
+        self.sign_uri(method, &uri, "", payload_hash)
     }
 
+    /// То же самое, но по произвольному пути и со строкой запроса: перечень
+    /// объектов запрашивается у бакета (`/bucket?list-type=2&...`), а не у
+    /// ключа. Второй копии SigV4 заводить нельзя — расходятся молча.
+    fn sign_uri(
+        &self,
+        method: &str,
+        canonical_uri: &str,
+        canonical_query: &str,
+        payload_hash: &str,
+    ) -> (String, Vec<(String, String)>) {
+        sign_uri_with(
+            &self.cfg,
+            method,
+            canonical_uri,
+            canonical_query,
+            payload_hash,
+        )
+    }
     /// Подписанная ссылка (SigV4 query-подпись) на прямую заливку/скачивание в
     /// хранилище на `ttl` секунд. Подписываем только `host`, payload —
     /// `UNSIGNED-PAYLOAD`, поэтому клиент шлёт файл любого content-type напрямую.
@@ -211,8 +239,109 @@ impl S3BlobStore {
     }
 }
 
+/// Развернуть пять обязательных XML-сущностей. Ключ приходит от S3 уже
+/// экранированным, и файл с `&` в имени иначе получил бы ключ `a&amp;b` —
+/// уборщик не нашёл бы на него ссылку и счёл сиротой.
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Достать содержимое первого `<tag>…</tag>` внутри куска.
+fn xml_tag<'a>(кусок: &'a str, tag: &str) -> Option<&'a str> {
+    let открыть = format!("<{tag}>");
+    let закрыть = format!("</{tag}>");
+    let i = кусок.find(&открыть)? + открыть.len();
+    let j = кусок[i..].find(&закрыть)? + i;
+    Some(&кусок[i..j])
+}
+
+/// Разобрать ответ ListObjectsV2: объекты и метку продолжения.
+///
+/// Полноценный XML-разбор здесь не нужен: ответ известной формы, без
+/// пространств имён и вложенных `Contents`. Зависимость ради него была бы
+/// дороже двадцати строк.
+fn parse_list_v2(xml: &str) -> (Vec<svod_kernel::blobs::BlobEntry>, Option<String>) {
+    let mut out = Vec::new();
+    for кусок in xml.split("<Contents>").skip(1) {
+        let кусок = кусок.split("</Contents>").next().unwrap_or(кусок);
+        let Some(key) = xml_tag(кусок, "Key") else {
+            continue;
+        };
+        let size = xml_tag(кусок, "Size")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let modified = xml_tag(кусок, "LastModified")
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v.trim()).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        out.push(svod_kernel::blobs::BlobEntry {
+            key: xml_unescape(key),
+            size,
+            modified,
+        });
+    }
+    // Метку продолжения берём ТОЛЬКО при IsTruncated=true: некоторые хранилища
+    // отдают её и в последнем ответе, и обход зациклился бы.
+    let truncated = xml_tag(xml, "IsTruncated").map(|v| v.trim() == "true") == Some(true);
+    let token = if truncated {
+        xml_tag(xml, "NextContinuationToken").map(|v| xml_unescape(v.trim()))
+    } else {
+        None
+    };
+    (out, token)
+}
+
 #[async_trait]
 impl BlobStore for S3BlobStore {
+    async fn list(&self, prefix: &str) -> ApiResult<Vec<svod_kernel::blobs::BlobEntry>> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        // Ответ ограничен тысячей объектов — идём страницами, пока есть метка.
+        loop {
+            let mut params: Vec<(&str, String)> = vec![("list-type", "2".to_string())];
+            if !prefix.is_empty() {
+                params.push(("prefix", prefix.to_string()));
+            }
+            if let Some(t) = &token {
+                params.push(("continuation-token", t.clone()));
+            }
+            params.sort_by(|a, b| a.0.cmp(b.0));
+            let query = params
+                .iter()
+                .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let uri = format!("/{}", self.cfg.bucket);
+            let (url, headers) = self.sign_uri("GET", &uri, &query, &sha256_hex(b""));
+            let mut rb = self.client.get(format!("{url}?{query}"));
+            for (k, v) in headers {
+                rb = rb.header(k, v);
+            }
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| AppError::Internal(format!("S3 list: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Internal(format!("S3 list: {}", resp.status())));
+            }
+            let xml = resp
+                .text()
+                .await
+                .map_err(|e| AppError::Internal(format!("S3 list: чтение ответа: {e}")))?;
+            let (страница, дальше) = parse_list_v2(&xml);
+            out.extend(страница);
+            match дальше {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     async fn put_bytes(
         &self,
         key: &str,
@@ -448,6 +577,106 @@ mod tests {
         }
     }
 
+    /// Обобщение подписи не должно менять уже работавшие запросы: с пустой
+    /// строкой запроса `sign` обязан давать ровно то же, что и раньше. Сверяем
+    /// с `sign_uri`, чтобы расхождение не всплыло на живом хранилище.
+    #[test]
+    fn подпись_без_запроса_не_изменилась() {
+        let c = cfg(None);
+        let пусто = sha256_hex(b"");
+        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто);
+        assert_eq!(url, "http://mytask-rustfs:9000/b/a/b.txt");
+        let auth = &h.iter().find(|(k, _)| k == "authorization").unwrap().1;
+        assert!(
+            auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"),
+            "состав подписанных заголовков менять нельзя: {auth}"
+        );
+    }
+
+    /// Перечень подписывается по бакету со строкой запроса. Если строка не
+    /// попадёт в подпись, хранилище ответит SignatureDoesNotMatch — и уборщик
+    /// решит, что перечислять нечего.
+    #[test]
+    fn строка_запроса_влияет_на_подпись() {
+        let c = cfg(None);
+        let пусто = sha256_hex(b"");
+        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто);
+        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто);
+        let взять = |h: &Vec<(String, String)>| {
+            h.iter()
+                .find(|(k, _)| k == "authorization")
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_ne!(
+            взять(&без),
+            взять(&с_запросом),
+            "строка запроса не вошла в подпись"
+        );
+    }
+
+    /// Ответ перечня разбирается вручную — значит на нём и надо проверяться.
+    #[test]
+    fn перечень_разбирается_с_экранированием() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>2f1a/отчёт &amp; смета.pdf</Key>
+    <LastModified>2026-08-30T09:15:00.000Z</LastModified>
+    <Size>1024</Size>
+  </Contents>
+  <Contents>
+    <Key>9c04/схема.png</Key>
+    <LastModified>2026-09-01T12:00:00.000Z</LastModified>
+    <Size>77</Size>
+  </Contents>
+</ListBucketResult>"#;
+        let (записи, дальше) = parse_list_v2(xml);
+        assert_eq!(записи.len(), 2);
+        assert_eq!(
+            записи[0].key, "2f1a/отчёт & смета.pdf",
+            "ключ остался экранированным — уборщик не нашёл бы ссылку и счёл файл сиротой"
+        );
+        assert_eq!(записи[0].size, 1024);
+        assert!(
+            записи[0].modified.is_some(),
+            "без времени нельзя судить о возрасте"
+        );
+        assert!(дальше.is_none(), "обход не должен продолжаться");
+    }
+
+    /// Страницы по тысяче: без метки продолжения перечень оборвётся молча, а
+    /// уборщик решит, что остальных файлов не существует.
+    #[test]
+    fn обход_продолжается_пока_ответ_обрезан() {
+        let обрезан = r#"<ListBucketResult>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>1ueGc/Xb+0==</NextContinuationToken>
+  <Contents><Key>a</Key><Size>1</Size><LastModified>2026-09-01T12:00:00.000Z</LastModified></Contents>
+</ListBucketResult>"#;
+        assert_eq!(parse_list_v2(обрезан).1.as_deref(), Some("1ueGc/Xb+0=="));
+
+        // Некоторые хранилища отдают метку и в последнем ответе — брать её
+        // нельзя, обход зациклится.
+        let последний = r#"<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <NextContinuationToken>хвост</NextContinuationToken>
+  <Contents><Key>a</Key><Size>1</Size><LastModified>2026-09-01T12:00:00.000Z</LastModified></Contents>
+</ListBucketResult>"#;
+        assert_eq!(parse_list_v2(последний).1, None, "обход зациклится");
+    }
+
+    /// Пустой бакет — пустой перечень, а не паника на отсутствующих тегах.
+    #[test]
+    fn пустой_ответ_не_ломает_разбор() {
+        let xml = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+        let (записи, дальше) = parse_list_v2(xml);
+        assert!(записи.is_empty());
+        assert!(дальше.is_none());
+    }
+
     /// Внутреннее хранилище ссылку не отдаёт: 302 на внутренний адрес из
     /// браузера не открывается, и картинки перестают показываться.
     #[test]
@@ -464,6 +693,9 @@ mod tests {
         )
         .expect("ссылка должна быть");
         assert_eq!(url, "https://s3.example.ru/b/f.png?X-Amz-Signature=abc");
-        assert!(!url.contains("mytask-rustfs"), "внутренний адрес утёк: {url}");
+        assert!(
+            !url.contains("mytask-rustfs"),
+            "внутренний адрес утёк: {url}"
+        );
     }
 }
