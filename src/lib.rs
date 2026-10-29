@@ -525,7 +525,7 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
         svod_kernel::plugin::PluginManifest {
             id: "files-s3",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.1, <0.2",
+            kernel: ">=0.2, <0.3",
             name: "Файловое хранилище (S3)",
             deps: &[],
             default_enabled: true,
