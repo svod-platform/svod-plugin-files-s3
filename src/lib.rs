@@ -1,6 +1,6 @@
 //! Реализация порта `BlobStore` поверх S3-совместимого хранилища (MinIO / rustfs /
 //! AWS S3). Взаимозаменяема с `svod-plugin-files` (локальная ФС): продукт включает
-//! обе, активна ОДНА — по конфигу (`S3_ENDPOINT` → S3; иначе `FILES_ROOT` → ФС).
+//! обе. Параметр `S3_STORE_NAME` позволяет использовать S3 как отдельное хранилище.
 //!
 //! HTTP — на `reqwest`, подпись запросов — **ручной AWS Signature V4** (без тяжёлого
 //! S3-SDK; примитивы `hmac`/`sha2` уже в дереве зависимостей). Адресация —
@@ -18,6 +18,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Переменные окружения S3-хранилища.
 const S3_ENDPOINT: &str = "S3_ENDPOINT";
+const S3_STORE_NAME: &str = "S3_STORE_NAME";
 
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -514,9 +515,7 @@ impl BlobStore for S3BlobStore {
     }
 }
 
-/// Плагин S3-хранилища. Порт `BlobStore` предоставляется, ТОЛЬКО если задан
-/// `S3_ENDPOINT` (иначе активна локальная ФС из `svod-plugin-files`). Обе — один
-/// порт, поэтому одновременно задавать `S3_ENDPOINT` и `FILES_ROOT` нельзя.
+/// Плагин S3-хранилища. При заданном `S3_STORE_NAME` потребитель выбирает его по имени.
 pub struct FilesS3Plugin;
 
 #[async_trait::async_trait]
@@ -525,12 +524,14 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
         svod_kernel::plugin::PluginManifest {
             id: "files-s3",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.2, <0.3",
+            kernel: "0.3",
             name: "Файловое хранилище (S3)",
             deps: &[],
             default_enabled: true,
             requires: &[],
-            provides: if svod_kernel::config::str_var(S3_ENDPOINT).is_some() {
+            provides: if svod_kernel::config::str_var(S3_ENDPOINT).is_some()
+                && svod_kernel::config::str_var(S3_STORE_NAME).is_none()
+            {
                 &[<dyn BlobStore as svod_kernel::platform::Port>::NAME]
             } else {
                 &[]
@@ -545,10 +546,14 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
 
     async fn provide_ports(
         &self,
-        _storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
+        let name = svod_kernel::config::str_var(S3_STORE_NAME);
         let Some(cfg) = S3Config::from_env() else {
+            anyhow::ensure!(
+                name.is_none(),
+                "S3_STORE_NAME требует S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY и S3_SECRET_KEY"
+            );
             return Ok(());
         };
         tracing::info!(
@@ -556,8 +561,12 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
             cfg.endpoint,
             cfg.bucket
         );
-        platform.provide::<dyn BlobStore>(std::sync::Arc::new(S3BlobStore::new(cfg)));
-        Ok(())
+        svod_kernel::blobs::provide_backend(
+            platform,
+            name,
+            "s3",
+            std::sync::Arc::new(S3BlobStore::new(cfg)),
+        )
     }
 }
 
