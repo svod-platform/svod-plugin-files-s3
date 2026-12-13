@@ -9,6 +9,7 @@
 //! пока байтовые методы (attachments ≤ 25 МБ идут через сервис).
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 use svod_kernel::blobs::{BlobMeta, BlobStore, BlobStream};
@@ -108,6 +109,10 @@ pub struct S3BlobStore {
     client: reqwest::Client,
 }
 
+fn amz_date(now: Timestamp) -> String {
+    now.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+
 /// SigV4 поверх одной конфигурации. Свободной функцией, а не методом: подпись
 /// не зависит от HTTP-клиента, и проверять её надо без него — построить клиент
 /// в тесте нельзя, провайдер шифрования ставит хост.
@@ -117,10 +122,10 @@ fn sign_uri_with(
     canonical_uri: &str,
     canonical_query: &str,
     payload_hash: &str,
+    now: Timestamp,
 ) -> (String, Vec<(String, String)>) {
-    let now = chrono::Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+    let amz_date = amz_date(now);
+    let date_stamp = &amz_date[..8];
 
     let canonical_headers = format!(
         "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
@@ -190,6 +195,7 @@ impl S3BlobStore {
             canonical_uri,
             canonical_query,
             payload_hash,
+            Timestamp::now(),
         )
     }
     /// Подписанная ссылка (SigV4 query-подпись) на прямую заливку/скачивание в
@@ -197,9 +203,8 @@ impl S3BlobStore {
     /// `UNSIGNED-PAYLOAD`, поэтому клиент шлёт файл любого content-type напрямую.
     fn presign(&self, method: &str, key: &str, ttl: u64) -> String {
         let c = &self.cfg;
-        let now = chrono::Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let amz_date = amz_date(Timestamp::now());
+        let date_stamp = &amz_date[..8];
         let scope = format!("{date_stamp}/{}/s3/aws4_request", c.region);
         let credential = format!("{}/{scope}", c.access_key);
         // Параметры подписи: отсортированы по ключу, значения uri-encoded.
@@ -260,6 +265,39 @@ fn xml_tag<'a>(кусок: &'a str, tag: &str) -> Option<&'a str> {
     Some(&кусок[i..j])
 }
 
+fn parse_last_modified(value: &str) -> Option<Timestamp> {
+    let value = value.trim();
+    // Jiff принимает и сокращённые даты. S3 присылает RFC 3339 с секундами.
+    let (datetime, suffix) = value.split_at_checked(19)?;
+    let dt = datetime.as_bytes();
+    if dt[4] != b'-'
+        || dt[7] != b'-'
+        || !matches!(dt[10], b'T' | b't' | b' ')
+        || dt[13] != b':'
+        || dt[16] != b':'
+    {
+        return None;
+    }
+    let (fraction, offset) = suffix.split_at(suffix.find(['Z', 'z', '+', '-'])?);
+    match offset.as_bytes() {
+        [b'Z' | b'z']
+        | [b'+' | b'-', b'0'..=b'1', b'0'..=b'9', b':', _, _]
+        | [b'+' | b'-', b'2', b'0'..=b'3', b':', _, _] => {}
+        _ => return None,
+    }
+    if !fraction.is_empty() {
+        let digits = fraction.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Как и раньше, отбрасываем доли меньше наносекунды.
+        if digits.len() > 9 {
+            return format!("{datetime}.{}{offset}", &digits[..9]).parse().ok();
+        }
+    }
+    value.parse().ok()
+}
+
 /// Разобрать ответ ListObjectsV2: объекты и метку продолжения.
 ///
 /// Полноценный XML-разбор здесь не нужен: ответ известной формы, без
@@ -275,9 +313,7 @@ fn parse_list_v2(xml: &str) -> (Vec<svod_kernel::blobs::BlobEntry>, Option<Strin
         let size = xml_tag(кусок, "Size")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let modified = xml_tag(кусок, "LastModified")
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v.trim()).ok())
-            .map(|d| d.with_timezone(&chrono::Utc));
+        let modified = xml_tag(кусок, "LastModified").and_then(parse_last_modified);
         out.push(svod_kernel::blobs::BlobEntry {
             key: xml_unescape(key),
             size,
@@ -524,7 +560,7 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
         svod_kernel::plugin::PluginManifest {
             id: "files-s3",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: "0.3",
+            kernel: "0.4",
             name: "Файловое хранилище (S3)",
             deps: &[],
             default_enabled: true,
@@ -593,9 +629,13 @@ mod tests {
     fn подпись_без_запроса_не_изменилась() {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
-        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто);
+        let now = "2026-01-01T00:15:30.123+01:00".parse().unwrap();
+        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто, now);
         assert_eq!(url, "http://mytask-rustfs:9000/b/a/b.txt");
+        let date = &h.iter().find(|(k, _)| k == "x-amz-date").unwrap().1;
+        assert_eq!(date, "20251231T231530Z");
         let auth = &h.iter().find(|(k, _)| k == "authorization").unwrap().1;
+        assert!(auth.contains("Credential=k/20251231/us-east-1/s3/aws4_request"));
         assert!(
             auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"),
             "состав подписанных заголовков менять нельзя: {auth}"
@@ -609,8 +649,9 @@ mod tests {
     fn строка_запроса_влияет_на_подпись() {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
-        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто);
-        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто);
+        let now = Timestamp::UNIX_EPOCH;
+        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто, now);
+        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто, now);
         let взять = |h: &Vec<(String, String)>| {
             h.iter()
                 .find(|(k, _)| k == "authorization")
@@ -633,12 +674,12 @@ mod tests {
   <IsTruncated>false</IsTruncated>
   <Contents>
     <Key>2f1a/отчёт &amp; смета.pdf</Key>
-    <LastModified>2026-08-30T09:15:00.000Z</LastModified>
+    <LastModified> 2026-08-30T09:15:00.1234567890+02:30 </LastModified>
     <Size>1024</Size>
   </Contents>
   <Contents>
     <Key>9c04/схема.png</Key>
-    <LastModified>2026-09-01T12:00:00.000Z</LastModified>
+    <LastModified>2026-09-01T12:00Z</LastModified>
     <Size>77</Size>
   </Contents>
 </ListBucketResult>"#;
@@ -649,10 +690,11 @@ mod tests {
             "ключ остался экранированным — уборщик не нашёл бы ссылку и счёл файл сиротой"
         );
         assert_eq!(записи[0].size, 1024);
-        assert!(
-            записи[0].modified.is_some(),
-            "без времени нельзя судить о возрасте"
+        assert_eq!(
+            записи[0].modified,
+            Some("2026-08-30T06:45:00.123456789Z".parse().unwrap())
         );
+        assert_eq!(записи[1].modified, None);
         assert!(дальше.is_none(), "обход не должен продолжаться");
     }
 
