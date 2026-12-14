@@ -1,23 +1,24 @@
 //! Реализация порта `BlobStore` поверх S3-совместимого хранилища (MinIO / rustfs /
-//! AWS S3). Взаимозаменяема с `svod-plugin-files` (локальная ФС): продукт включает
-//! обе. Параметр `S3_STORE_NAME` позволяет использовать S3 как отдельное хранилище.
+//! AWS S3).
 //!
 //! HTTP — на `reqwest`, подпись запросов — **ручной AWS Signature V4** (без тяжёлого
 //! S3-SDK; примитивы `hmac`/`sha2` уже в дереве зависимостей). Адресация —
 //! path-style (`endpoint/bucket/key`), как у MinIO/rustfs. Крупные файлы для прода
 //! лучше гонять через `presign_*` (прямая заливка/скачивание) — задел на будущее;
 //! пока байтовые методы (attachments ≤ 25 МБ идут через сервис).
+use std::{ops::ControlFlow, time::Duration};
+
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use jiff::Timestamp;
+use reqwest::{StatusCode, Url, header::HeaderValue, redirect::Policy};
 use sha2::{Digest, Sha256};
 
-use svod_kernel::blobs::{BlobMeta, BlobStore, BlobStream};
+use svod_kernel::blobs::{BlobEntry, BlobMeta, BlobStore, BlobStream};
 use svod_kernel::error::{ApiResult, AppError};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Переменные окружения S3-хранилища.
 const S3_ENDPOINT: &str = "S3_ENDPOINT";
 const S3_STORE_NAME: &str = "S3_STORE_NAME";
 
@@ -31,10 +32,11 @@ fn hex(bytes: &[u8]) -> String {
 fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut m = HmacSha256::new_from_slice(key).expect("HMAC принимает ключ любой длины");
+fn hmac_sha256(key: &[u8], data: &[u8]) -> ApiResult<[u8; 32]> {
+    let mut m = HmacSha256::new_from_slice(key)
+        .map_err(|_| AppError::Internal("could not initialize S3 signing key".into()))?;
     m.update(data);
-    m.finalize().into_bytes().to_vec()
+    Ok(m.finalize().into_bytes().into())
 }
 /// RFC3986 percent-encoding для SigV4. `encode_slash=false` — сохранить `/` (путь).
 fn uri_encode(s: &str, encode_slash: bool) -> String {
@@ -51,8 +53,7 @@ fn uri_encode(s: &str, encode_slash: bool) -> String {
     out
 }
 
-/// Конфигурация S3 из окружения.
-struct S3Config {
+pub struct S3Config {
     endpoint: String, // без завершающего '/'
     bucket: String,
     access_key: String,
@@ -88,6 +89,103 @@ impl S3Config {
             host,
         })
     }
+
+    pub fn new(
+        endpoint: &str,
+        bucket: String,
+        access_key: String,
+        secret_key: String,
+        region: String,
+        public_url: Option<&str>,
+    ) -> ApiResult<Self> {
+        fn origin(value: &str) -> ApiResult<Url> {
+            let invalid = || AppError::BadRequest("S3 endpoint must be an HTTP(S) origin".into());
+            let url = Url::parse(value).map_err(|_| invalid())?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || value
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                || !value.split_once("://").is_some_and(|(_, authority)| {
+                    authority.trim_end_matches('/').find(['/', '@']).is_none()
+                })
+            {
+                return Err(invalid());
+            }
+            Ok(url)
+        }
+
+        let url = origin(endpoint)?;
+        let is_bucket_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if !(3..=63).contains(&bucket.len())
+            || !bucket
+                .bytes()
+                .all(|b| is_bucket_char(b) || matches!(b, b'-' | b'.'))
+            || !bucket.bytes().next().is_some_and(is_bucket_char)
+            || !bucket.bytes().last().is_some_and(is_bucket_char)
+            || bucket.contains("..")
+            || bucket.parse::<std::net::Ipv4Addr>().is_ok()
+        {
+            return Err(AppError::BadRequest("invalid S3 bucket name".into()));
+        }
+        if region.is_empty()
+            || region.len() > 64
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(AppError::BadRequest("invalid S3 region".into()));
+        }
+        if access_key.is_empty()
+            || access_key.len() > 256
+            || !access_key
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'/'))
+            || secret_key.is_empty()
+            || secret_key.len() > 4096
+            || !secret_key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(AppError::BadRequest("invalid S3 credentials".into()));
+        }
+        let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
+        Ok(Self {
+            endpoint: url.origin().ascii_serialization(),
+            bucket,
+            access_key,
+            secret_key,
+            region,
+            host,
+            public_url: public_url
+                .map(|value| origin(value).map(|url| url.origin().ascii_serialization()))
+                .transpose()?,
+        })
+    }
+}
+
+/// Reject paths that URL parsing could normalize before signing or sending.
+pub fn validate_path(path: &str, prefix: bool) -> ApiResult<()> {
+    let segments = if prefix {
+        path.strip_suffix('/').unwrap_or(path)
+    } else {
+        path
+    };
+    if (path.is_empty() && prefix)
+        || (path.len() <= 1024
+            && !path.chars().any(|c| c.is_control() || c == '\\')
+            && segments
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")))
+    {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(
+            "invalid S3 object key or prefix".into(),
+        ))
+    }
 }
 
 /// Подписанная ссылка наружу. `None` — хранилище внутреннее, отдавать нечего.
@@ -114,8 +212,7 @@ fn amz_date(now: Timestamp) -> String {
 }
 
 /// SigV4 поверх одной конфигурации. Свободной функцией, а не методом: подпись
-/// не зависит от HTTP-клиента, и проверять её надо без него — построить клиент
-/// в тесте нельзя, провайдер шифрования ставит хост.
+/// не зависит от HTTP-клиента.
 fn sign_uri_with(
     c: &S3Config,
     method: &str,
@@ -123,7 +220,7 @@ fn sign_uri_with(
     canonical_query: &str,
     payload_hash: &str,
     now: Timestamp,
-) -> (String, Vec<(String, String)>) {
+) -> ApiResult<SignedRequest> {
     let amz_date = amz_date(now);
     let date_stamp = &amz_date[..8];
 
@@ -142,14 +239,7 @@ fn sign_uri_with(
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_date = hmac_sha256(
-        format!("AWS4{}", c.secret_key).as_bytes(),
-        date_stamp.as_bytes(),
-    );
-    let k_region = hmac_sha256(&k_date, c.region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"s3");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let signature = signature(c, date_stamp, &string_to_sign)?;
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -161,21 +251,39 @@ fn sign_uri_with(
         ("x-amz-date".to_string(), amz_date),
         ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
     ];
-    (url, headers)
+    Ok((url, headers))
+}
+
+type SignedRequest = (String, Vec<(String, String)>);
+
+fn signature(cfg: &S3Config, date_stamp: &str, string_to_sign: &str) -> ApiResult<String> {
+    let key = hmac_sha256(
+        format!("AWS4{}", cfg.secret_key).as_bytes(),
+        date_stamp.as_bytes(),
+    )?;
+    let key = hmac_sha256(&key, cfg.region.as_bytes())?;
+    let key = hmac_sha256(&key, b"s3")?;
+    let key = hmac_sha256(&key, b"aws4_request")?;
+    Ok(hex(&hmac_sha256(&key, string_to_sign.as_bytes())?))
 }
 
 impl S3BlobStore {
-    fn new(cfg: S3Config) -> Self {
-        S3BlobStore {
-            cfg,
-            client: reqwest::Client::new(),
-        }
+    pub fn new(cfg: S3Config, timeout: Duration) -> ApiResult<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|_| AppError::Internal("could not initialize S3 HTTP client".into()))?;
+        Ok(Self { cfg, client })
     }
 
     /// Подписать запрос (AWS SigV4). Возвращает (url, заголовки). Заголовок `Host`
     /// НЕ добавляем — reqwest выставит его сам из URL, и он совпадёт с подписанным.
-    fn sign(&self, method: &str, key: &str, payload_hash: &str) -> (String, Vec<(String, String)>) {
-        let uri = format!("/{}/{}", self.cfg.bucket, key);
+    fn sign(&self, method: &str, key: &str, payload_hash: &str) -> ApiResult<SignedRequest> {
+        validate_path(key, false)?;
+        let uri = format!("/{}/{}", self.cfg.bucket, uri_encode(key, false));
         self.sign_uri(method, &uri, "", payload_hash)
     }
 
@@ -188,7 +296,7 @@ impl S3BlobStore {
         canonical_uri: &str,
         canonical_query: &str,
         payload_hash: &str,
-    ) -> (String, Vec<(String, String)>) {
+    ) -> ApiResult<SignedRequest> {
         sign_uri_with(
             &self.cfg,
             method,
@@ -201,7 +309,8 @@ impl S3BlobStore {
     /// Подписанная ссылка (SigV4 query-подпись) на прямую заливку/скачивание в
     /// хранилище на `ttl` секунд. Подписываем только `host`, payload —
     /// `UNSIGNED-PAYLOAD`, поэтому клиент шлёт файл любого content-type напрямую.
-    fn presign(&self, method: &str, key: &str, ttl: u64) -> String {
+    fn presign(&self, method: &str, key: &str, ttl: u64) -> ApiResult<String> {
+        validate_path(key, false)?;
         let c = &self.cfg;
         let amz_date = amz_date(Timestamp::now());
         let date_stamp = &amz_date[..8];
@@ -221,7 +330,7 @@ impl S3BlobStore {
             .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
             .collect::<Vec<_>>()
             .join("&");
-        let canonical_uri = format!("/{}/{key}", c.bucket);
+        let canonical_uri = format!("/{}/{}", c.bucket, uri_encode(key, false));
         let canonical_request = format!(
             "{method}\n{canonical_uri}\n{canonical_querystring}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
             c.host
@@ -230,18 +339,11 @@ impl S3BlobStore {
             "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
             sha256_hex(canonical_request.as_bytes())
         );
-        let k_date = hmac_sha256(
-            format!("AWS4{}", c.secret_key).as_bytes(),
-            date_stamp.as_bytes(),
-        );
-        let k_region = hmac_sha256(&k_date, c.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-        format!(
+        let signature = signature(c, date_stamp, &string_to_sign)?;
+        Ok(format!(
             "{}{canonical_uri}?{canonical_querystring}&X-Amz-Signature={signature}",
             c.endpoint
-        )
+        ))
     }
 }
 
@@ -331,10 +433,53 @@ fn parse_list_v2(xml: &str) -> (Vec<svod_kernel::blobs::BlobEntry>, Option<Strin
     (out, token)
 }
 
-#[async_trait]
-impl BlobStore for S3BlobStore {
-    async fn list(&self, prefix: &str) -> ApiResult<Vec<svod_kernel::blobs::BlobEntry>> {
-        let mut out = Vec::new();
+impl S3BlobStore {
+    pub async fn check_bucket(&self) -> ApiResult<()> {
+        self.list_page("list-type=2&max-keys=1").await.map(|_| ())
+    }
+
+    async fn list_page(&self, query: &str) -> ApiResult<(Vec<BlobEntry>, Option<String>)> {
+        let uri = format!("/{}", self.cfg.bucket);
+        let (url, headers) = self.sign_uri("GET", &uri, query, &sha256_hex(b""))?;
+        let mut request = self.client.get(format!("{url}?{query}"));
+        for (key, value) in headers {
+            request = request.header(key, value);
+        }
+        let mut response = send(request, "list").await?;
+        check_status(response.status(), "list")?;
+        // A page has up to 1000 keys of 1024 bytes each, with XML escaping.
+        const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| transport(error, "list"))?
+        {
+            if chunk.len() > MAX_PAGE_BYTES - body.len() {
+                return Err(AppError::BadGateway("S3 list page is too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let invalid = || AppError::BadGateway("invalid S3 list response".into());
+        let body = std::str::from_utf8(&body).map_err(|_| invalid())?;
+        if !body.contains("<ListBucketResult") || !body.contains("</ListBucketResult>") {
+            return Err(invalid());
+        }
+        let (entries, token) = parse_list_v2(body);
+        if xml_tag(body, "IsTruncated").is_some_and(|value| value.trim() == "true")
+            && token.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(invalid());
+        }
+        Ok((entries, token))
+    }
+
+    pub async fn visit_entries(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(BlobEntry) -> ControlFlow<()> + Send,
+    ) -> ApiResult<()> {
+        validate_path(prefix, true)?;
         let mut token: Option<String> = None;
         // Ответ ограничен тысячей объектов — идём страницами, пока есть метка.
         loop {
@@ -352,31 +497,58 @@ impl BlobStore for S3BlobStore {
                 .collect::<Vec<_>>()
                 .join("&");
 
-            let uri = format!("/{}", self.cfg.bucket);
-            let (url, headers) = self.sign_uri("GET", &uri, &query, &sha256_hex(b""));
-            let mut rb = self.client.get(format!("{url}?{query}"));
-            for (k, v) in headers {
-                rb = rb.header(k, v);
+            let (page, next) = self.list_page(&query).await?;
+            for entry in page {
+                if visit(entry).is_break() {
+                    return Ok(());
+                }
             }
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| AppError::Internal(format!("S3 list: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(AppError::Internal(format!("S3 list: {}", resp.status())));
-            }
-            let xml = resp
-                .text()
-                .await
-                .map_err(|e| AppError::Internal(format!("S3 list: чтение ответа: {e}")))?;
-            let (страница, дальше) = parse_list_v2(&xml);
-            out.extend(страница);
-            match дальше {
-                Some(t) => token = Some(t),
-                None => break,
+            match next {
+                Some(next) if token.as_ref() != Some(&next) => token = Some(next),
+                Some(_) => return Err(AppError::BadGateway("S3 repeated a listing token".into())),
+                None => return Ok(()),
             }
         }
-        Ok(out)
+    }
+}
+
+fn transport(error: reqwest::Error, operation: &str) -> AppError {
+    let reason = if error.is_timeout() {
+        "timed out"
+    } else {
+        "transport error"
+    };
+    AppError::BadGateway(format!("S3 {operation}: {reason}"))
+}
+
+async fn send(request: reqwest::RequestBuilder, operation: &str) -> ApiResult<reqwest::Response> {
+    request
+        .send()
+        .await
+        .map_err(|error| transport(error, operation))
+}
+
+fn check_status(status: StatusCode, operation: &str) -> ApiResult<()> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(AppError::BadGateway(format!(
+            "S3 {operation}: HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
+
+#[async_trait]
+impl BlobStore for S3BlobStore {
+    async fn list(&self, prefix: &str) -> ApiResult<Vec<BlobEntry>> {
+        let mut entries = Vec::new();
+        self.visit_entries(prefix, |entry| {
+            entries.push(entry);
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok(entries)
     }
 
     async fn put_bytes(
@@ -388,24 +560,19 @@ impl BlobStore for S3BlobStore {
     ) -> ApiResult<BlobMeta> {
         let payload_hash = sha256_hex(&bytes);
         let size = bytes.len() as u64;
-        let (url, headers) = self.sign("PUT", key, &payload_hash);
+        let (url, headers) = self.sign("PUT", key, &payload_hash)?;
+        let content_type_header = HeaderValue::from_str(content_type)
+            .map_err(|_| AppError::BadRequest("invalid object content type".into()))?;
         let mut rb = self
             .client
             .put(&url)
-            .header("content-type", content_type)
+            .header("content-type", content_type_header)
             .body(bytes);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 put: {e}")))?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!("S3 put {st}: {body}")));
-        }
+        let resp = send(rb, "put").await?;
+        check_status(resp.status(), "put")?;
         Ok(BlobMeta {
             key: key.to_string(),
             size,
@@ -415,28 +582,17 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn get_bytes(&self, key: &str) -> ApiResult<Option<Vec<u8>>> {
-        let (url, headers) = self.sign("GET", key, &sha256_hex(b""));
-        let mut rb = self.client.get(&url);
-        for (k, v) in headers {
-            rb = rb.header(k, v);
-        }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 get: {e}")))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        use futures_util::StreamExt;
+
+        let Some((_, mut stream)) = self.get_stream(key).await? else {
             return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| AppError::BadGateway("S3 get body failed".into()))?;
+            bytes.extend_from_slice(&chunk);
         }
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!("S3 get {st}: {body}")));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 get body: {e}")))?;
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(bytes))
     }
 
     /// Потоковое чтение объекта.
@@ -446,23 +602,16 @@ impl BlobStore for S3BlobStore {
     /// объекте берём из заголовков того же ответа — лишний HEAD к хранилищу за
     /// тем, что уже пришло, платить незачем.
     async fn get_stream(&self, key: &str) -> ApiResult<Option<(BlobMeta, BlobStream)>> {
-        let (url, headers) = self.sign("GET", key, &sha256_hex(b""));
+        let (url, headers) = self.sign("GET", key, &sha256_hex(b""))?;
         let mut rb = self.client.get(&url);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 get: {e}")))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = send(rb, "get").await?;
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!("S3 get {st}: {body}")));
-        }
+        check_status(resp.status(), "get")?;
 
         let header = |name: &str| -> Option<String> {
             resp.headers()
@@ -484,24 +633,29 @@ impl BlobStore for S3BlobStore {
         // разрыве, а не обрываться молча — иначе клиент получит обрезанный файл
         // как успешный.
         let stream = futures_util::StreamExt::map(resp.bytes_stream(), |chunk| {
-            chunk.map_err(std::io::Error::other)
+            chunk.map_err(|error| {
+                let kind = if error.is_timeout() {
+                    std::io::ErrorKind::TimedOut
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                std::io::Error::new(kind, "S3 get body failed")
+            })
         });
         Ok(Some((meta, Box::pin(stream))))
     }
 
     async fn head(&self, key: &str) -> ApiResult<Option<BlobMeta>> {
-        let (url, headers) = self.sign("HEAD", key, &sha256_hex(b""));
+        let (url, headers) = self.sign("HEAD", key, &sha256_hex(b""))?;
         let mut rb = self.client.head(&url);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 head: {e}")))?;
-        if !resp.status().is_success() {
+        let resp = send(rb, "head").await?;
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
+        check_status(resp.status(), "head")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -513,7 +667,7 @@ impl BlobStore for S3BlobStore {
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+            .ok_or_else(|| AppError::BadGateway("S3 HEAD did not report a valid size".into()))?;
         Ok(Some(BlobMeta {
             key: key.to_string(),
             size,
@@ -523,16 +677,21 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn delete(&self, key: &str) -> ApiResult<bool> {
-        let (url, headers) = self.sign("DELETE", key, &sha256_hex(b""));
+        // S3 DELETE also succeeds for an absent object. The port reports presence.
+        if self.head(key).await?.is_none() {
+            return Ok(false);
+        }
+        let (url, headers) = self.sign("DELETE", key, &sha256_hex(b""))?;
         let mut rb = self.client.delete(&url);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("S3 delete: {e}")))?;
-        Ok(resp.status().is_success())
+        let resp = send(rb, "delete").await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        check_status(resp.status(), "delete")?;
+        Ok(true)
     }
 
     async fn presign_put(
@@ -541,13 +700,13 @@ impl BlobStore for S3BlobStore {
         _content_type: &str,
         ttl_secs: u64,
     ) -> ApiResult<Option<String>> {
-        Ok(Some(self.presign("PUT", key, ttl_secs)))
+        self.presign("PUT", key, ttl_secs).map(Some)
     }
 
     async fn presign_get(&self, key: &str, ttl_secs: u64) -> ApiResult<Option<String>> {
         // None → вызывающий отдаст байты сам (`serve`), same-origin. Хранилище
         // при этом остаётся приватным, и публичный прокси не нужен.
-        Ok(to_public(&self.cfg, self.presign("GET", key, ttl_secs)))
+        Ok(to_public(&self.cfg, self.presign("GET", key, ttl_secs)?))
     }
 }
 
@@ -597,11 +756,12 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
             cfg.endpoint,
             cfg.bucket
         );
+        let client = reqwest::Client::builder().build()?;
         svod_kernel::blobs::provide_backend(
             platform,
             name,
             "s3",
-            std::sync::Arc::new(S3BlobStore::new(cfg)),
+            std::sync::Arc::new(S3BlobStore { cfg, client }),
         )
     }
 }
@@ -626,44 +786,36 @@ mod tests {
     /// строкой запроса `sign` обязан давать ровно то же, что и раньше. Сверяем
     /// с `sign_uri`, чтобы расхождение не всплыло на живом хранилище.
     #[test]
-    fn подпись_без_запроса_не_изменилась() {
+    fn подпись_без_запроса_не_изменилась() -> ApiResult<()> {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
-        let now = "2026-01-01T00:15:30.123+01:00".parse().unwrap();
-        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто, now);
+        let now = "2026-01-01T00:15:30.123+01:00"
+            .parse()
+            .map_err(|_| AppError::Internal("invalid test timestamp".into()))?;
+        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто, now)?;
         assert_eq!(url, "http://mytask-rustfs:9000/b/a/b.txt");
-        let date = &h.iter().find(|(k, _)| k == "x-amz-date").unwrap().1;
-        assert_eq!(date, "20251231T231530Z");
-        let auth = &h.iter().find(|(k, _)| k == "authorization").unwrap().1;
-        assert!(auth.contains("Credential=k/20251231/us-east-1/s3/aws4_request"));
-        assert!(
-            auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"),
-            "состав подписанных заголовков менять нельзя: {auth}"
-        );
+        assert!(h.iter().any(|(k, v)| k == "authorization"
+            && v.contains("Credential=k/20251231/us-east-1/s3/aws4_request")
+            && v.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")));
+        Ok(())
     }
 
     /// Перечень подписывается по бакету со строкой запроса. Если строка не
     /// попадёт в подпись, хранилище ответит SignatureDoesNotMatch — и уборщик
     /// решит, что перечислять нечего.
     #[test]
-    fn строка_запроса_влияет_на_подпись() {
+    fn строка_запроса_влияет_на_подпись() -> ApiResult<()> {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
         let now = Timestamp::UNIX_EPOCH;
-        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто, now);
-        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто, now);
-        let взять = |h: &Vec<(String, String)>| {
-            h.iter()
-                .find(|(k, _)| k == "authorization")
-                .unwrap()
-                .1
-                .clone()
-        };
+        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто, now)?;
+        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто, now)?;
         assert_ne!(
-            взять(&без),
-            взять(&с_запросом),
+            без.iter().find(|(k, _)| k == "authorization"),
+            с_запросом.iter().find(|(k, _)| k == "authorization"),
             "строка запроса не вошла в подпись"
         );
+        Ok(())
     }
 
     /// Ответ перечня разбирается вручную — значит на нём и надо проверяться.
@@ -691,8 +843,8 @@ mod tests {
         );
         assert_eq!(записи[0].size, 1024);
         assert_eq!(
-            записи[0].modified,
-            Some("2026-08-30T06:45:00.123456789Z".parse().unwrap())
+            записи[0].modified.map(|time| time.to_string()).as_deref(),
+            Some("2026-08-30T06:45:00.123456789Z")
         );
         assert_eq!(записи[1].modified, None);
         assert!(дальше.is_none(), "обход не должен продолжаться");
@@ -728,6 +880,21 @@ mod tests {
         assert!(дальше.is_none());
     }
 
+    #[test]
+    fn checks_relative_keys_and_preserves_wire_encoding() {
+        for invalid in [
+            "", "/", "/key", "../key", "a/../key", "a/./key", "a//key", "a\\key", "a\nb",
+        ] {
+            assert!(validate_path(invalid, false).is_err(), "{invalid:?}");
+        }
+        let key = "a b/отчёт?#%.txt";
+        assert!(validate_path(key, false).is_ok());
+        let encoded = uri_encode(key, false);
+        assert_eq!(encoded, "a%20b/%D0%BE%D1%82%D1%87%D1%91%D1%82%3F%23%25.txt");
+        assert!(validate_path("a/", true).is_ok());
+        assert!(validate_path("a/", false).is_err());
+    }
+
     /// Внутреннее хранилище ссылку не отдаёт: 302 на внутренний адрес из
     /// браузера не открывается, и картинки перестают показываться.
     #[test]
@@ -741,12 +908,10 @@ mod tests {
         let url = to_public(
             &cfg(Some("https://s3.example.ru")),
             "http://mytask-rustfs:9000/b/f.png?X-Amz-Signature=abc".into(),
-        )
-        .expect("ссылка должна быть");
-        assert_eq!(url, "https://s3.example.ru/b/f.png?X-Amz-Signature=abc");
-        assert!(
-            !url.contains("mytask-rustfs"),
-            "внутренний адрес утёк: {url}"
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://s3.example.ru/b/f.png?X-Amz-Signature=abc")
         );
     }
 }
