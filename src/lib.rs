@@ -786,7 +786,7 @@ mod tests {
     /// строкой запроса `sign` обязан давать ровно то же, что и раньше. Сверяем
     /// с `sign_uri`, чтобы расхождение не всплыло на живом хранилище.
     #[test]
-    fn подпись_без_запроса_не_изменилась() -> ApiResult<()> {
+    fn signature_without_query_string_is_unchanged() -> ApiResult<()> {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
         let now = "2026-01-01T00:15:30.123+01:00"
@@ -804,7 +804,7 @@ mod tests {
     /// попадёт в подпись, хранилище ответит SignatureDoesNotMatch — и уборщик
     /// решит, что перечислять нечего.
     #[test]
-    fn строка_запроса_влияет_на_подпись() -> ApiResult<()> {
+    fn query_string_affects_signature() -> ApiResult<()> {
         let c = cfg(None);
         let пусто = sha256_hex(b"");
         let now = Timestamp::UNIX_EPOCH;
@@ -820,7 +820,7 @@ mod tests {
 
     /// Ответ перечня разбирается вручную — значит на нём и надо проверяться.
     #[test]
-    fn перечень_разбирается_с_экранированием() {
+    fn listing_decodes_escaped_values() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult>
   <IsTruncated>false</IsTruncated>
@@ -853,7 +853,7 @@ mod tests {
     /// Страницы по тысяче: без метки продолжения перечень оборвётся молча, а
     /// уборщик решит, что остальных файлов не существует.
     #[test]
-    fn обход_продолжается_пока_ответ_обрезан() {
+    fn listing_continues_while_response_is_truncated() {
         let обрезан = r#"<ListBucketResult>
   <IsTruncated>true</IsTruncated>
   <NextContinuationToken>1ueGc/Xb+0==</NextContinuationToken>
@@ -873,7 +873,7 @@ mod tests {
 
     /// Пустой бакет — пустой перечень, а не паника на отсутствующих тегах.
     #[test]
-    fn пустой_ответ_не_ломает_разбор() {
+    fn parser_handles_empty_response() {
         let xml = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
         let (записи, дальше) = parse_list_v2(xml);
         assert!(записи.is_empty());
@@ -898,13 +898,13 @@ mod tests {
     /// Внутреннее хранилище ссылку не отдаёт: 302 на внутренний адрес из
     /// браузера не открывается, и картинки перестают показываться.
     #[test]
-    fn без_публичного_адреса_ссылки_нет() {
+    fn no_link_without_public_endpoint() {
         assert!(to_public(&cfg(None), "http://mytask-rustfs:9000/b/f.png?sig=1".into()).is_none());
     }
 
     /// Публичное — отдаёт, и внутренний адрес наружу не просачивается.
     #[test]
-    fn внутренний_адрес_заменяется_на_внешний() {
+    fn public_endpoint_replaces_internal_endpoint() {
         let url = to_public(
             &cfg(Some("https://s3.example.ru")),
             "http://mytask-rustfs:9000/b/f.png?X-Amz-Signature=abc".into(),
