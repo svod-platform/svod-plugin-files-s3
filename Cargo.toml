@@ -1,6 +1,6 @@
 [package]
 name = "svod-plugin-files-s3"
-version = "0.3.0"
+version = "0.4.0"
 # Версионируется независимо от продукта: совместимость объявлена в паспорте.
 edition = "2024"
 
@@ -8,7 +8,7 @@ edition = "2024"
 # Может работать одновременно с локальной ФС под явным именем S3_STORE_NAME.
 # HTTP — на reqwest, подпись — ручной AWS SigV4 (без тяжёлого S3-SDK).
 [dependencies]
-svod-kernel = { version = "0.3", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
@@ -21,7 +21,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 hmac = "0.12"
 sha2 = "0.10"
-chrono = { version = "0.4", features = ["clock"] }
+jiff = "1"
 # Потоковое чтение объекта: набор данных едет клиенту кусками, а не целиком в
 # память сервера (порт BlobStore, решение 0009).
 futures-util = { version = "0.3", default-features = false }
