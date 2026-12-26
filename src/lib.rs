@@ -1,11 +1,10 @@
-//! Реализация порта `BlobStore` поверх S3-совместимого хранилища (MinIO / rustfs /
-//! AWS S3).
+//! Implementation of the `BlobStore` port over S3-compatible storage (MinIO / rustfs / AWS S3).
 //!
-//! HTTP — на `reqwest`, подпись запросов — **ручной AWS Signature V4** (без тяжёлого
-//! S3-SDK; примитивы `hmac`/`sha2` уже в дереве зависимостей). Адресация —
-//! path-style (`endpoint/bucket/key`), как у MinIO/rustfs. Крупные файлы для прода
-//! лучше гонять через `presign_*` (прямая заливка/скачивание) — задел на будущее;
-//! пока байтовые методы (attachments ≤ 25 МБ идут через сервис).
+//! Uses `reqwest` for HTTP and **hand-written AWS Signature V4** request signing (no heavyweight S3
+//! SDK; the `hmac`/`sha2` primitives are already in the dependency tree). Uses path-style
+//! addressing (`endpoint/bucket/key`), as MinIO/rustfs do. For production, large files are better
+//! handled through `presign_*` for direct uploads/downloads; this is groundwork for future support.
+//! For now, byte-based methods are used (attachments ≤ 25 MB go through the service).
 use std::{ops::ControlFlow, time::Duration};
 
 use async_trait::async_trait;
@@ -38,7 +37,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> ApiResult<[u8; 32]> {
     m.update(data);
     Ok(m.finalize().into_bytes().into())
 }
-/// RFC3986 percent-encoding для SigV4. `encode_slash=false` — сохранить `/` (путь).
+/// RFC3986 percent-encoding for SigV4. `encode_slash=false` preserves `/` (the path separator).
 fn uri_encode(s: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
@@ -54,13 +53,13 @@ fn uri_encode(s: &str, encode_slash: bool) -> String {
 }
 
 pub struct S3Config {
-    endpoint: String, // без завершающего '/'
+    endpoint: String, // without a trailing '/'
     bucket: String,
     access_key: String,
     secret_key: String,
     region: String,
-    host: String, // host[:port] из endpoint — для заголовка Host и подписи
-    /// Адрес хранилища, доступный из браузера. Пусто — хранилище внутреннее.
+    host: String, // host[:port] from the endpoint, used for the Host header and signing
+    /// Storage address accessible from the browser. Empty means the storage is private.
     public_url: Option<String>,
 }
 
@@ -188,20 +187,19 @@ pub fn validate_path(path: &str, prefix: bool) -> ApiResult<()> {
     }
 }
 
-/// Подписанная ссылка наружу. `None` — хранилище внутреннее, отдавать нечего.
+/// Signed external URL. `None` means the storage is private, so there is nothing to return.
 ///
-/// Зачем это правило. Подпись делается для endpoint'а, которым ходит сервер, а
-/// он бывает внутренним (`mytask-rustfs:9000`). Отдать такую ссылку браузеру —
-/// значит сломать показ картинок и аватаров: 302 уводит на адрес, которого
-/// снаружи нет. Поэтому ссылку отдаём, только когда явно сказано, каким адресом
-/// хранилище видно из мира.
+/// Why this rule exists. The signature is generated for the endpoint used by the server, which may
+/// be internal (`storage:9000`). Returning that URL to the browser would break images and avatars:
+/// the 302 would redirect to an address that is not reachable externally. So a URL is returned only
+/// when an externally accessible storage address is explicitly provided.
 fn to_public(cfg: &S3Config, url: String) -> Option<String> {
     cfg.public_url
         .as_ref()
         .map(|p| url.replacen(&cfg.endpoint, p, 1))
 }
 
-/// S3-реализация файлового хранилища.
+/// S3 implementation of the file storage.
 pub struct S3BlobStore {
     cfg: S3Config,
     client: reqwest::Client,
@@ -211,8 +209,8 @@ fn amz_date(now: Timestamp) -> String {
     now.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// SigV4 поверх одной конфигурации. Свободной функцией, а не методом: подпись
-/// не зависит от HTTP-клиента.
+/// SigV4 over a single configuration. A free function rather than a method, since signing does not
+/// depend on the HTTP client.
 fn sign_uri_with(
     c: &S3Config,
     method: &str,
@@ -279,17 +277,17 @@ impl S3BlobStore {
         Ok(Self { cfg, client })
     }
 
-    /// Подписать запрос (AWS SigV4). Возвращает (url, заголовки). Заголовок `Host`
-    /// НЕ добавляем — reqwest выставит его сам из URL, и он совпадёт с подписанным.
+    /// Sign a request (AWS SigV4). Returns `(url, headers)`. Do NOT add the `Host` header: reqwest
+    /// sets it from the URL, and it will match the signed value.
     fn sign(&self, method: &str, key: &str, payload_hash: &str) -> ApiResult<SignedRequest> {
         validate_path(key, false)?;
         let uri = format!("/{}/{}", self.cfg.bucket, uri_encode(key, false));
         self.sign_uri(method, &uri, "", payload_hash)
     }
 
-    /// То же самое, но по произвольному пути и со строкой запроса: перечень
-    /// объектов запрашивается у бакета (`/bucket?list-type=2&...`), а не у
-    /// ключа. Второй копии SigV4 заводить нельзя — расходятся молча.
+    /// The same, but for an arbitrary path and query string: object listing is requested from the
+    /// bucket (`/bucket?list-type=2&...`), not from an object key. Do not create a second copy of
+    /// SigV4; the two implementations could silently diverge.
     fn sign_uri(
         &self,
         method: &str,
@@ -306,9 +304,9 @@ impl S3BlobStore {
             Timestamp::now(),
         )
     }
-    /// Подписанная ссылка (SigV4 query-подпись) на прямую заливку/скачивание в
-    /// хранилище на `ttl` секунд. Подписываем только `host`, payload —
-    /// `UNSIGNED-PAYLOAD`, поэтому клиент шлёт файл любого content-type напрямую.
+    /// Signed URL (SigV4 query signing) for direct upload/download to storage, valid for `ttl`
+    /// seconds. Only `host` is signed and the payload is `UNSIGNED-PAYLOAD`, so the client can send
+    /// a file with any content type directly.
     fn presign(&self, method: &str, key: &str, ttl: u64) -> ApiResult<String> {
         validate_path(key, false)?;
         let c = &self.cfg;
@@ -316,7 +314,7 @@ impl S3BlobStore {
         let date_stamp = &amz_date[..8];
         let scope = format!("{date_stamp}/{}/s3/aws4_request", c.region);
         let credential = format!("{}/{scope}", c.access_key);
-        // Параметры подписи: отсортированы по ключу, значения uri-encoded.
+        // Signing parameters, sorted by key with URI-encoded values.
         let mut params: Vec<(&str, String)> = vec![
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
             ("X-Amz-Credential", credential),
@@ -347,9 +345,9 @@ impl S3BlobStore {
     }
 }
 
-/// Развернуть пять обязательных XML-сущностей. Ключ приходит от S3 уже
-/// экранированным, и файл с `&` в имени иначе получил бы ключ `a&amp;b` —
-/// уборщик не нашёл бы на него ссылку и счёл сиротой.
+/// Decode the five required XML entities. S3 returns the key already escaped; otherwise, a file
+/// named `a&b` would have the key `a&amp;b`, so the cleanup process would not find its reference
+/// and would treat it as orphaned.
 fn xml_unescape(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -358,18 +356,18 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Достать содержимое первого `<tag>…</tag>` внутри куска.
-fn xml_tag<'a>(кусок: &'a str, tag: &str) -> Option<&'a str> {
-    let открыть = format!("<{tag}>");
-    let закрыть = format!("</{tag}>");
-    let i = кусок.find(&открыть)? + открыть.len();
-    let j = кусок[i..].find(&закрыть)? + i;
-    Some(&кусок[i..j])
+/// Extract the contents of the first `<tag>…</tag>` within a chunk.
+fn xml_tag<'a>(fragment: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let i = fragment.find(&open)? + open.len();
+    let j = fragment[i..].find(&close)? + i;
+    Some(&fragment[i..j])
 }
 
 fn parse_last_modified(value: &str) -> Option<Timestamp> {
     let value = value.trim();
-    // Jiff принимает и сокращённые даты. S3 присылает RFC 3339 с секундами.
+    // Jiff accepts shortened dates too. S3 sends RFC 3339 timestamps with seconds.
     let (datetime, suffix) = value.split_at_checked(19)?;
     let dt = datetime.as_bytes();
     if dt[4] != b'-'
@@ -392,7 +390,7 @@ fn parse_last_modified(value: &str) -> Option<Timestamp> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        // Как и раньше, отбрасываем доли меньше наносекунды.
+        // As before, discard fractions smaller than a nanosecond.
         if digits.len() > 9 {
             return format!("{datetime}.{}{offset}", &digits[..9]).parse().ok();
         }
@@ -400,30 +398,29 @@ fn parse_last_modified(value: &str) -> Option<Timestamp> {
     value.parse().ok()
 }
 
-/// Разобрать ответ ListObjectsV2: объекты и метку продолжения.
+/// Parse a ListObjectsV2 response: objects and continuation token.
 ///
-/// Полноценный XML-разбор здесь не нужен: ответ известной формы, без
-/// пространств имён и вложенных `Contents`. Зависимость ради него была бы
-/// дороже двадцати строк.
+/// A full XML parser is not needed here: the response has a known shape, with no namespaces or
+/// nested `Contents`. Adding a dependency for it would cost more than these twenty lines.
 fn parse_list_v2(xml: &str) -> (Vec<svod_kernel::blobs::BlobEntry>, Option<String>) {
     let mut out = Vec::new();
-    for кусок in xml.split("<Contents>").skip(1) {
-        let кусок = кусок.split("</Contents>").next().unwrap_or(кусок);
-        let Some(key) = xml_tag(кусок, "Key") else {
+    for fragment in xml.split("<Contents>").skip(1) {
+        let fragment = fragment.split("</Contents>").next().unwrap_or(fragment);
+        let Some(key) = xml_tag(fragment, "Key") else {
             continue;
         };
-        let size = xml_tag(кусок, "Size")
+        let size = xml_tag(fragment, "Size")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let modified = xml_tag(кусок, "LastModified").and_then(parse_last_modified);
+        let modified = xml_tag(fragment, "LastModified").and_then(parse_last_modified);
         out.push(svod_kernel::blobs::BlobEntry {
             key: xml_unescape(key),
             size,
             modified,
         });
     }
-    // Метку продолжения берём ТОЛЬКО при IsTruncated=true: некоторые хранилища
-    // отдают её и в последнем ответе, и обход зациклился бы.
+    // Use the continuation token ONLY when IsTruncated=true: some storage systems return it even in
+    // the final response, which would cause the scan to loop forever.
     let truncated = xml_tag(xml, "IsTruncated").map(|v| v.trim() == "true") == Some(true);
     let token = if truncated {
         xml_tag(xml, "NextContinuationToken").map(|v| xml_unescape(v.trim()))
@@ -474,38 +471,51 @@ impl S3BlobStore {
         Ok((entries, token))
     }
 
+    pub async fn entries_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> ApiResult<(Vec<BlobEntry>, Option<String>)> {
+        validate_path(prefix, true)?;
+        if !(1..=1000).contains(&limit) || cursor.is_some_and(str::is_empty) {
+            return Err(AppError::BadRequest(
+                "Invalid listing limit or cursor".into(),
+            ));
+        }
+        let mut query = String::new();
+        if let Some(token) = cursor {
+            query.push_str("continuation-token=");
+            query.push_str(&uri_encode(token, true));
+            query.push('&');
+        }
+        query.push_str(&format!("list-type=2&max-keys={limit}"));
+        if !prefix.is_empty() {
+            query.push_str("&prefix=");
+            query.push_str(&uri_encode(prefix, true));
+        }
+        let (page, next) = self.list_page(&query).await?;
+        if page.len() > usize::from(limit) || (next.is_some() && next.as_deref() == cursor) {
+            return Err(AppError::BadGateway("Invalid S3 listing page".into()));
+        }
+        Ok((page, next))
+    }
+
     pub async fn visit_entries(
         &self,
         prefix: &str,
         mut visit: impl FnMut(BlobEntry) -> ControlFlow<()> + Send,
     ) -> ApiResult<()> {
-        validate_path(prefix, true)?;
         let mut token: Option<String> = None;
-        // Ответ ограничен тысячей объектов — идём страницами, пока есть метка.
         loop {
-            let mut params: Vec<(&str, String)> = vec![("list-type", "2".to_string())];
-            if !prefix.is_empty() {
-                params.push(("prefix", prefix.to_string()));
-            }
-            if let Some(t) = &token {
-                params.push(("continuation-token", t.clone()));
-            }
-            params.sort_by(|a, b| a.0.cmp(b.0));
-            let query = params
-                .iter()
-                .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
-                .collect::<Vec<_>>()
-                .join("&");
-
-            let (page, next) = self.list_page(&query).await?;
+            let (page, next) = self.entries_page(prefix, token.as_deref(), 1000).await?;
             for entry in page {
                 if visit(entry).is_break() {
                     return Ok(());
                 }
             }
             match next {
-                Some(next) if token.as_ref() != Some(&next) => token = Some(next),
-                Some(_) => return Err(AppError::BadGateway("S3 repeated a listing token".into())),
+                Some(next) => token = Some(next),
                 None => return Ok(()),
             }
         }
@@ -521,11 +531,33 @@ fn transport(error: reqwest::Error, operation: &str) -> AppError {
     AppError::BadGateway(format!("S3 {operation}: {reason}"))
 }
 
+fn retry_delay(value: Option<&HeaderValue>, now: std::time::SystemTime) -> u32 {
+    let Some(value) = value.and_then(|v| v.to_str().ok()) else {
+        return 1;
+    };
+    if let Ok(seconds) = value.parse::<u32>() {
+        return seconds.max(1);
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .and_then(|date| date.duration_since(now).ok())
+        .map(|delay| delay.as_secs_f64().ceil() as u32)
+        .unwrap_or(1)
+        .max(1)
+}
+
 async fn send(request: reqwest::RequestBuilder, operation: &str) -> ApiResult<reqwest::Response> {
-    request
+    let response = request
         .send()
         .await
-        .map_err(|error| transport(error, operation))
+        .map_err(|error| transport(error, operation))?;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::UpstreamRateLimited(retry_delay(
+            response.headers().get(reqwest::header::RETRY_AFTER),
+            std::time::SystemTime::now(),
+        )));
+    }
+    Ok(response)
 }
 
 fn check_status(status: StatusCode, operation: &str) -> ApiResult<()> {
@@ -595,12 +627,10 @@ impl BlobStore for S3BlobStore {
         Ok(Some(bytes))
     }
 
-    /// Потоковое чтение объекта.
+    /// Stream object reads.
     ///
-    /// Ради этого метод и переопределён: реализация по умолчанию собирает весь
-    /// объект в память, а наборы данных бывают в сотни мегабайт. Сведения об
-    /// объекте берём из заголовков того же ответа — лишний HEAD к хранилищу за
-    /// тем, что уже пришло, платить незачем.
+    /// Read the body in chunks and get metadata from headers in the same response, without a
+    /// separate HEAD request.
     async fn get_stream(&self, key: &str) -> ApiResult<Option<(BlobMeta, BlobStream)>> {
         let (url, headers) = self.sign("GET", key, &sha256_hex(b""))?;
         let mut rb = self.client.get(&url);
@@ -629,9 +659,8 @@ impl BlobStore for S3BlobStore {
             filename: header("x-amz-meta-filename"),
         };
 
-        // Ошибку сети переводим в ошибку ввода-вывода: поток обязан говорить о
-        // разрыве, а не обрываться молча — иначе клиент получит обрезанный файл
-        // как успешный.
+        // Convert network errors to I/O errors: the stream must report a disconnect rather than
+        // silently ending, or the client could receive a truncated file as a successful response.
         let stream = futures_util::StreamExt::map(resp.bytes_stream(), |chunk| {
             chunk.map_err(|error| {
                 let kind = if error.is_timeout() {
@@ -704,13 +733,13 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn presign_get(&self, key: &str, ttl_secs: u64) -> ApiResult<Option<String>> {
-        // None → вызывающий отдаст байты сам (`serve`), same-origin. Хранилище
-        // при этом остаётся приватным, и публичный прокси не нужен.
+        // None → the caller serves the bytes itself (`serve`), same-origin. The storage remains
+        // private, and no public proxy is needed.
         Ok(to_public(&self.cfg, self.presign("GET", key, ttl_secs)?))
     }
 }
 
-/// Плагин S3-хранилища. При заданном `S3_STORE_NAME` потребитель выбирает его по имени.
+/// S3 storage plugin. When `S3_STORE_NAME` is set, the consumer selects it by name.
 pub struct FilesS3Plugin;
 
 #[async_trait::async_trait]
@@ -720,7 +749,7 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
             id: "files-s3",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
-            name: "Файловое хранилище (S3)",
+            name: "File storage (S3)",
             deps: &[],
             default_enabled: true,
             requires: &[],
@@ -747,12 +776,12 @@ impl svod_kernel::plugin::Plugin for FilesS3Plugin {
         let Some(cfg) = S3Config::from_env() else {
             anyhow::ensure!(
                 name.is_none(),
-                "S3_STORE_NAME требует S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY и S3_SECRET_KEY"
+                "S3_STORE_NAME requires S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, and S3_SECRET_KEY"
             );
             return Ok(());
         };
         tracing::info!(
-            "file storage enabled at {} bucket {} (S3-совместимое)",
+            "file storage enabled at {} bucket {} (S3-compatible)",
             cfg.endpoint,
             cfg.bucket
         );
@@ -772,112 +801,130 @@ mod tests {
 
     fn cfg(public: Option<&str>) -> S3Config {
         S3Config {
-            endpoint: "http://mytask-rustfs:9000".into(),
+            endpoint: "http://storage:9000".into(),
             bucket: "b".into(),
             access_key: "k".into(),
             secret_key: "s".into(),
             region: "us-east-1".into(),
-            host: "mytask-rustfs:9000".into(),
+            host: "storage:9000".into(),
             public_url: public.map(str::to_string),
         }
     }
 
-    /// Обобщение подписи не должно менять уже работавшие запросы: с пустой
-    /// строкой запроса `sign` обязан давать ровно то же, что и раньше. Сверяем
-    /// с `sign_uri`, чтобы расхождение не всплыло на живом хранилище.
+    /// Generalizing signing must not change existing requests: with an empty query string, `sign`
+    /// must produce exactly the same result as before. Compare with `sign_uri` so any discrepancy
+    /// is caught before it appears with live storage.
     #[test]
     fn signature_without_query_string_is_unchanged() -> ApiResult<()> {
         let c = cfg(None);
-        let пусто = sha256_hex(b"");
+        let empty_hash = sha256_hex(b"");
         let now = "2026-01-01T00:15:30.123+01:00"
             .parse()
             .map_err(|_| AppError::Internal("invalid test timestamp".into()))?;
-        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &пусто, now)?;
-        assert_eq!(url, "http://mytask-rustfs:9000/b/a/b.txt");
+        let (url, h) = sign_uri_with(&c, "GET", "/b/a/b.txt", "", &empty_hash, now)?;
+        assert_eq!(url, "http://storage:9000/b/a/b.txt");
         assert!(h.iter().any(|(k, v)| k == "authorization"
             && v.contains("Credential=k/20251231/us-east-1/s3/aws4_request")
             && v.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")));
         Ok(())
     }
 
-    /// Перечень подписывается по бакету со строкой запроса. Если строка не
-    /// попадёт в подпись, хранилище ответит SignatureDoesNotMatch — и уборщик
-    /// решит, что перечислять нечего.
+    /// The listing request is signed for the bucket with its query string. If the query string is
+    /// not included in the signature, storage returns SignatureDoesNotMatch, and the cleanup
+    /// process will assume there is nothing to list.
     #[test]
     fn query_string_affects_signature() -> ApiResult<()> {
         let c = cfg(None);
-        let пусто = sha256_hex(b"");
+        let empty_hash = sha256_hex(b"");
         let now = Timestamp::UNIX_EPOCH;
-        let (_, без) = sign_uri_with(&c, "GET", "/b", "", &пусто, now)?;
-        let (_, с_запросом) = sign_uri_with(&c, "GET", "/b", "list-type=2", &пусто, now)?;
+        let (_, without_query) = sign_uri_with(&c, "GET", "/b", "", &empty_hash, now)?;
+        let (_, with_query) = sign_uri_with(&c, "GET", "/b", "list-type=2", &empty_hash, now)?;
         assert_ne!(
-            без.iter().find(|(k, _)| k == "authorization"),
-            с_запросом.iter().find(|(k, _)| k == "authorization"),
-            "строка запроса не вошла в подпись"
+            without_query.iter().find(|(k, _)| k == "authorization"),
+            with_query.iter().find(|(k, _)| k == "authorization"),
+            "query string was not included in the signature"
         );
         Ok(())
     }
 
-    /// Ответ перечня разбирается вручную — значит на нём и надо проверяться.
+    #[test]
+    fn retry_after_supports_seconds_and_absolute_http_dates() -> anyhow::Result<()> {
+        let now = httpdate::parse_http_date("Tue, 15 Nov 1994 08:12:31 GMT")?;
+        assert_eq!(retry_delay(Some(&HeaderValue::from_static("30")), now), 30);
+        assert_eq!(
+            retry_delay(
+                Some(&HeaderValue::from_static("Tue, 15 Nov 1994 08:12:38 GMT")),
+                now
+            ),
+            7
+        );
+        assert_eq!(
+            retry_delay(Some(&HeaderValue::from_static("invalid")), now),
+            1
+        );
+        assert_eq!(retry_delay(None, now), 1);
+        Ok(())
+    }
+
     #[test]
     fn listing_decodes_escaped_values() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult>
   <IsTruncated>false</IsTruncated>
   <Contents>
-    <Key>2f1a/отчёт &amp; смета.pdf</Key>
+    <Key>2f1a/report &amp; estimate.pdf</Key>
     <LastModified> 2026-08-30T09:15:00.1234567890+02:30 </LastModified>
     <Size>1024</Size>
   </Contents>
   <Contents>
-    <Key>9c04/схема.png</Key>
+    <Key>9c04/diagram.png</Key>
     <LastModified>2026-09-01T12:00Z</LastModified>
     <Size>77</Size>
   </Contents>
 </ListBucketResult>"#;
-        let (записи, дальше) = parse_list_v2(xml);
-        assert_eq!(записи.len(), 2);
+        let (entries, next) = parse_list_v2(xml);
+        assert_eq!(entries.len(), 2);
         assert_eq!(
-            записи[0].key, "2f1a/отчёт & смета.pdf",
-            "ключ остался экранированным — уборщик не нашёл бы ссылку и счёл файл сиротой"
+            entries[0].key, "2f1a/report & estimate.pdf",
+            "key remained escaped—the cleaner would not find the link and would treat the file as orphaned"
         );
-        assert_eq!(записи[0].size, 1024);
+        assert_eq!(entries[0].size, 1024);
         assert_eq!(
-            записи[0].modified.map(|time| time.to_string()).as_deref(),
+            entries[0].modified.map(|time| time.to_string()).as_deref(),
             Some("2026-08-30T06:45:00.123456789Z")
         );
-        assert_eq!(записи[1].modified, None);
-        assert!(дальше.is_none(), "обход не должен продолжаться");
+        assert_eq!(entries[1].modified, None);
+        assert!(next.is_none(), "traversal must not continue");
     }
 
-    /// Страницы по тысяче: без метки продолжения перечень оборвётся молча, а
-    /// уборщик решит, что остальных файлов не существует.
+    /// Pages contain one thousand objects each: without a continuation token, the listing would
+    /// silently stop early, and the cleanup process would assume the remaining files do not exist.
     #[test]
     fn listing_continues_while_response_is_truncated() {
-        let обрезан = r#"<ListBucketResult>
+        let truncated = r#"<ListBucketResult>
   <IsTruncated>true</IsTruncated>
   <NextContinuationToken>1ueGc/Xb+0==</NextContinuationToken>
   <Contents><Key>a</Key><Size>1</Size><LastModified>2026-09-01T12:00:00.000Z</LastModified></Contents>
 </ListBucketResult>"#;
-        assert_eq!(parse_list_v2(обрезан).1.as_deref(), Some("1ueGc/Xb+0=="));
+        assert_eq!(parse_list_v2(truncated).1.as_deref(), Some("1ueGc/Xb+0=="));
 
-        // Некоторые хранилища отдают метку и в последнем ответе — брать её
-        // нельзя, обход зациклится.
-        let последний = r#"<ListBucketResult>
+        // Some storage systems return a token in the final response too; do not use it, or the scan
+        // will loop forever.
+        let last = r#"<ListBucketResult>
   <IsTruncated>false</IsTruncated>
-  <NextContinuationToken>хвост</NextContinuationToken>
+  <NextContinuationToken>tail</NextContinuationToken>
   <Contents><Key>a</Key><Size>1</Size><LastModified>2026-09-01T12:00:00.000Z</LastModified></Contents>
 </ListBucketResult>"#;
-        assert_eq!(parse_list_v2(последний).1, None, "обход зациклится");
+        assert_eq!(parse_list_v2(last).1, None, "traversal will loop");
     }
 
-    /// Пустой бакет — пустой перечень, а не паника на отсутствующих тегах.
+    /// An empty bucket yields an empty listing, not a panic due to missing tags.
     #[test]
     fn parser_handles_empty_response() {
         let xml = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-        let (записи, дальше) = parse_list_v2(xml);
-        assert!(записи.is_empty());
-        assert!(дальше.is_none());
+        let (entries, next) = parse_list_v2(xml);
+        assert!(entries.is_empty());
+        assert!(next.is_none());
     }
 
     #[test]
@@ -887,27 +934,27 @@ mod tests {
         ] {
             assert!(validate_path(invalid, false).is_err(), "{invalid:?}");
         }
-        let key = "a b/отчёт?#%.txt";
+        let key = "a b/résumé?#%.txt";
         assert!(validate_path(key, false).is_ok());
         let encoded = uri_encode(key, false);
-        assert_eq!(encoded, "a%20b/%D0%BE%D1%82%D1%87%D1%91%D1%82%3F%23%25.txt");
+        assert_eq!(encoded, "a%20b/r%C3%A9sum%C3%A9%3F%23%25.txt");
         assert!(validate_path("a/", true).is_ok());
         assert!(validate_path("a/", false).is_err());
     }
 
-    /// Внутреннее хранилище ссылку не отдаёт: 302 на внутренний адрес из
-    /// браузера не открывается, и картинки перестают показываться.
+    /// Private storage does not return a URL: a browser cannot open a 302 redirect to an internal
+    /// address, so images stop displaying.
     #[test]
     fn no_link_without_public_endpoint() {
-        assert!(to_public(&cfg(None), "http://mytask-rustfs:9000/b/f.png?sig=1".into()).is_none());
+        assert!(to_public(&cfg(None), "http://storage:9000/b/f.png?sig=1".into()).is_none());
     }
 
-    /// Публичное — отдаёт, и внутренний адрес наружу не просачивается.
+    /// Public storage returns a URL without leaking the internal address.
     #[test]
     fn public_endpoint_replaces_internal_endpoint() {
         let url = to_public(
             &cfg(Some("https://s3.example.ru")),
-            "http://mytask-rustfs:9000/b/f.png?X-Amz-Signature=abc".into(),
+            "http://storage:9000/b/f.png?X-Amz-Signature=abc".into(),
         );
         assert_eq!(
             url.as_deref(),
