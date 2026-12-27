@@ -1,19 +1,22 @@
 [package]
 name = "svod-plugin-files-s3"
 version = "0.4.0"
-# Версионируется независимо от продукта: совместимость объявлена в паспорте.
+# Versioned independently of the product: compatibility is declared in the manifest.
 edition = "2024"
+description = "S3-compatible object storage for SVOD."
+license = "Apache-2.0"
+repository = "https://github.com/svod-platform/svod-plugin-files-s3"
 
-# Реализация порта `BlobStore` поверх S3-совместимого хранилища (MinIO/rustfs/AWS).
-# Может работать одновременно с локальной ФС под явным именем S3_STORE_NAME.
-# HTTP — на reqwest, подпись — ручной AWS SigV4 (без тяжёлого S3-SDK).
+# Implementation of the `BlobStore` port over S3-compatible storage (MinIO/rustfs/AWS). Can run
+# alongside the local filesystem under the explicit name `S3_STORE_NAME`. Uses reqwest for HTTP and
+# a hand-written AWS SigV4 signer (no heavyweight S3 SDK).
 [dependencies]
 svod-kernel = { version = "0.4", path = "../svod-kernel" }
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1.55.0", features = ["rt"] }
 tracing = "0.1"
 anyhow = "1"
-axum = "0.8"
+axum = "0.8.9"
 reqwest = { version = "0.13", default-features = false, features = [
 	"rustls-no-provider",
 	"webpki-roots",
@@ -24,5 +27,6 @@ url = "2"
 hmac = "0.12"
 sha2 = "0.10"
 jiff = "1"
-# Потоковое чтение не требует загружать весь объект в память сервера.
+httpdate = "1"
+# Streaming reads do not require loading the entire object into server memory.
 futures-util = { version = "0.3", default-features = false }

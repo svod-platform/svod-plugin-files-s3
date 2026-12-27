@@ -1,41 +1,41 @@
 # svod-plugin-files-s3
 
-Плагин платформы «Свод»: файловое хранилище, совместимое с S3.
+SVOD platform plugin: S3-compatible file storage.
 
-Реализует порт `BlobStore` поверх S3-совместимого хранилища: MinIO, RustFS,
-AWS. Взаимозаменяем с `svod-plugin-files` (локальная файловая система): продукт
-включает обе реализации, а работает одна.
+Implements the `BlobStore` port over S3-compatible storage: MinIO, RustFS,
+AWS. Interchangeable with `svod-plugin-files` (local filesystem): the application
+includes both implementations, but only one is active.
 
-Какая именно, решает настройка, а не код:
+The configuration, not the code, determines which one:
 
-- задан `S3_ENDPOINT` — включается S3;
-- иначе задан `FILES_ROOT` — включается файловая система;
-- заданы обе — приложение не стартует. Паспорт плагина объявляет порт условно,
-  и проверка на старте ловит двусмысленность сразу, а не на первом файле.
+- `S3_ENDPOINT` is set — S3 is enabled;
+- otherwise, `FILES_ROOT` is set — the filesystem is enabled;
+- both are set — the application does not start. The plugin manifest declares the port conditionally,
+  and startup validation catches the ambiguity immediately, not on the first file.
 
-При смене поставщика S3 модули продолжают обращаться к объектам через `BlobStore`.
+The application uses a single `BlobStore` port to access objects regardless of the S3 provider.
 
-## Как устроено
+## How it works
 
-Подпись запросов — AWS SigV4 вручную, на `reqwest`, без тяжёлого пакета для S3.
-Причина простая: из всего S3 нужны четыре операции (положить, прочитать,
-сведения об объекте, удалить), а SDK тянет за собой заметный кусок зависимостей
-и своё время сборки.
+Request signing is implemented manually with AWS SigV4 on `reqwest`, without a heavyweight S3 package.
+The reason is simple: only four S3 operations are needed (put, read,
+object metadata, delete), while the SDK brings a substantial set of dependencies
+and additional build time.
 
-Чтение потоковое: содержимое едет клиенту кусками, а сведения об объекте
-берутся из заголовков того же ответа, вторым запросом ходить не надо. Ошибка
-сети переводится в ошибку ввода-вывода — вызывающий код не должен разбираться
-в различиях транспорта.
+Streaming reads: the content is sent to the client in chunks, while object metadata
+comes from the headers of the same response, so no second request is needed. A network
+error is converted to an I/O error—the calling code should not need to handle
+transport differences.
 
-## Настройка
+## Configuration
 
-| Переменная | Смысл |
+| Variable | Meaning |
 |---|---|
-| `S3_ENDPOINT` | адрес хранилища, например `https://s3.example.ru` |
-| `S3_BUCKET` | корзина |
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | учётные данные |
-| `S3_REGION` | область, по умолчанию `us-east-1` |
+| `S3_ENDPOINT` | storage address, for example `https://s3.example.ru` |
+| `S3_BUCKET` | bucket |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | credentials |
+| `S3_REGION` | region, defaults to `us-east-1` |
 
-## Зависимость от ядра
+## Core dependency
 
-Разместите `svod-kernel` версии 0.4 рядом с этим репозиторием. Хост и все поставщики `BlobStore` должны использовать одну копию ядра.
+Place `svod-kernel` version 0.4 alongside this repository. The host and all `BlobStore` providers must use the same copy of the core.
