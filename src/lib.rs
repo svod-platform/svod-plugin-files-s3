@@ -267,7 +267,7 @@ fn signature(cfg: &S3Config, date_stamp: &str, string_to_sign: &str) -> ApiResul
 
 impl S3BlobStore {
     pub fn new(cfg: S3Config, timeout: Duration) -> ApiResult<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(Policy::none())
